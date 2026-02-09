@@ -9,8 +9,9 @@ Important: this firmware is intended for a Prusa MK3 chassis that has been repur
 - Thermistor safety checks relaxed/disabled so the printer can boot and run without hotend/bed sensors (removes common `MINTEMP` faults on the stripped rig).
 - Default sound mode set to silent to keep the rig quiet.
 - Z homing direction flipped (homes upward) and related crash-protection logic adjusted so intentional Z stall homing does not kill the machine.
-- Auto Z alignment / mesh probing routines disabled for the rig (no bed/probe).
-- PINDA/probe support disabled/removed.
+- Stock `G80` mesh probing is intentionally disabled for the rig to avoid probing outside the DUT/safe area.
+- Added `M890` ink-robot contact probing: probes a host-provided rectangle, fits a plane, writes the correction into the existing Mesh Bed Leveling table, and enables MBL for the run.
+- Contact probing uses the `Z_MIN` input (normally-closed contact loop). Probe offsets are set to `0` so compensation aligns with the tool contact point.
 
 More context: https://github.com/GoodNotes/ink-robot/blob/main/docs/prusa-firmware-customizations.md
 
