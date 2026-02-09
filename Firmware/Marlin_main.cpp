@@ -2915,6 +2915,257 @@ exit:
     mesh_bed_leveling_flag = false;
 }
 
+// M890 - Ink-robot contact probing with plane-fit + Mesh Bed Leveling activation.
+// Probes a rectangular region (in world coordinates) using the Z_MIN endstop input (normally-closed contact loop).
+// Writes a planar compensation into the existing MBL 7x7 mesh as Z deltas relative to a reference point (rectangle center).
+//
+// Usage:
+//   M890 X<x> Y<y> W<w> H<h> N<n> Z<minZ> [C<samples>] [R<retract>]
+//
+// Notes:
+// - `Z` is a hard safety floor: the probe will never command below this Z while searching for contact.
+// - `N` is the probe grid resolution per axis (3/5/7).
+static void gcode_M890()
+{
+#ifdef MESH_BED_LEVELING
+    st_synchronize();
+    if (planner_aborted)
+        return;
+
+    if (!(axis_known_position[X_AXIS] && axis_known_position[Y_AXIS] && axis_known_position[Z_AXIS])) {
+        puts_P(PSTR("M890 failed: axes not homed"));
+        return;
+    }
+
+    if (!(code_seen('X') && code_seen('Y') && code_seen('W') && code_seen('H'))) {
+        puts_P(PSTR("M890 failed: X,Y,W,H required"));
+        return;
+    }
+
+    code_seen('X'); const float rect_x = code_value();
+    code_seen('Y'); const float rect_y = code_value();
+    code_seen('W'); const float rect_w = code_value();
+    code_seen('H'); const float rect_h = code_value();
+    if (!(rect_w > 0 && rect_h > 0)) {
+        puts_P(PSTR("M890 failed: W/H must be > 0"));
+        return;
+    }
+
+    uint8_t grid_n = 5;
+    if (code_seen('N')) {
+        const uint8_t value = code_value_uint8();
+        if (value == 3 || value == 5 || value == 7)
+            grid_n = value;
+    }
+
+    float min_z = 80.f;
+    if (code_seen('Z'))
+        min_z = code_value();
+
+    uint8_t samples = 3;
+    if (code_seen('C')) {
+        const uint8_t value = code_value_uint8();
+        if (value >= 1 && value <= 10)
+            samples = value;
+    }
+
+    float retract = 1.f;
+    if (code_seen('R')) {
+        const float value = code_value();
+        if (value >= 0.f && value <= 20.f)
+            retract = value;
+    }
+
+    const uint8_t point_count = grid_n * grid_n;
+    if (point_count == 0 || point_count > 49) {
+        puts_P(PSTR("M890 failed: invalid N"));
+        return;
+    }
+
+    float xs[49];
+    float ys[49];
+    float zs[49];
+
+    // Disable existing mesh correction while probing.
+    const uint8_t was_active = mbl.active;
+    mbl.active = 0;
+    plan_set_z_position(current_position[Z_AXIS]);
+
+    auto probe_triggered = []() -> bool {
+        return (READ(Z_MIN_PIN) != Z_MIN_ENDSTOP_INVERTING);
+    };
+
+    if (probe_triggered()) {
+        puts_P(PSTR("M890 failed: probe already triggered"));
+        mbl.active = was_active;
+        plan_set_z_position(current_position[Z_AXIS]);
+        return;
+    }
+
+    // Lift before the first move so we don't drag across the screen.
+    if (retract > 0.f) {
+        current_position[Z_AXIS] += retract;
+        if (current_position[Z_AXIS] > Z_MAX_POS) current_position[Z_AXIS] = Z_MAX_POS;
+        plan_buffer_line_curposXYZE(homing_feedrate[Z_AXIS] / 60);
+        st_synchronize();
+    }
+
+    const float x_step = (grid_n > 1) ? (rect_w / float(grid_n - 1)) : 0.f;
+    const float y_step = (grid_n > 1) ? (rect_h / float(grid_n - 1)) : 0.f;
+
+    uint8_t l_feedmultiply = setup_for_endstop_move(false);
+
+    uint8_t idx = 0;
+    for (uint8_t row = 0; row < grid_n; ++row) {
+        for (uint8_t col0 = 0; col0 < grid_n; ++col0) {
+            const uint8_t col = (row & 1) ? (grid_n - 1 - col0) : col0; // zig-zag
+            float x = rect_x + float(col) * x_step;
+            float y = rect_y + float(row) * y_step;
+
+            // Move to XY.
+            current_position[X_AXIS] = x;
+            current_position[Y_AXIS] = y;
+            world2machine_clamp(current_position[X_AXIS], current_position[Y_AXIS]);
+            plan_buffer_line_curposXYZE((homing_feedrate[X_AXIS] * 3) / 60);
+            st_synchronize();
+            if (planner_aborted)
+                goto cleanup;
+
+            if (probe_triggered()) {
+                puts_P(PSTR("M890 failed: probe triggered before descent"));
+                goto cleanup;
+            }
+
+            // Probe down to contact, but never below min_z.
+            if (!find_bed_induction_sensor_point_z(min_z, samples)) {
+                puts_P(PSTR("M890 failed: probe did not trigger"));
+                goto cleanup;
+            }
+
+            xs[idx] = x;
+            ys[idx] = y;
+            zs[idx] = current_position[Z_AXIS];
+            idx++;
+
+            // Retract after each touch.
+            if (retract > 0.f) {
+                current_position[Z_AXIS] += retract;
+                if (current_position[Z_AXIS] > Z_MAX_POS) current_position[Z_AXIS] = Z_MAX_POS;
+                plan_buffer_line_curposXYZE(homing_feedrate[Z_AXIS] / 60);
+                st_synchronize();
+                if (planner_aborted)
+                    goto cleanup;
+            }
+        }
+    }
+
+    if (idx != point_count) {
+        puts_P(PSTR("M890 failed: incomplete sample set"));
+        goto cleanup;
+    }
+
+    // Solve least-squares plane z = a*x + b*y + c.
+    float Sx = 0, Sy = 0, Sz = 0;
+    float Sxx = 0, Syy = 0, Sxy = 0;
+    float Sxz = 0, Syz = 0;
+    for (uint8_t i = 0; i < point_count; ++i) {
+        const float x = xs[i];
+        const float y = ys[i];
+        const float z = zs[i];
+        Sx += x;
+        Sy += y;
+        Sz += z;
+        Sxx += x * x;
+        Syy += y * y;
+        Sxy += x * y;
+        Sxz += x * z;
+        Syz += y * z;
+    }
+
+    float A[3][4] = {
+        { Sxx, Sxy, Sx,  Sxz },
+        { Sxy, Syy, Sy,  Syz },
+        { Sx,  Sy,  float(point_count), Sz  },
+    };
+
+    // Gaussian elimination with partial pivoting.
+    for (uint8_t k = 0; k < 3; ++k) {
+        uint8_t pivot = k;
+        float pivotAbs = fabs(A[k][k]);
+        for (uint8_t r = k + 1; r < 3; ++r) {
+            const float v = fabs(A[r][k]);
+            if (v > pivotAbs) {
+                pivotAbs = v;
+                pivot = r;
+            }
+        }
+        if (pivotAbs < 1e-6f) {
+            puts_P(PSTR("M890 failed: singular plane fit"));
+            goto cleanup;
+        }
+        if (pivot != k) {
+            for (uint8_t c = k; c < 4; ++c) {
+                const float tmp = A[k][c];
+                A[k][c] = A[pivot][c];
+                A[pivot][c] = tmp;
+            }
+        }
+        const float inv = 1.f / A[k][k];
+        for (uint8_t c = k; c < 4; ++c) A[k][c] *= inv;
+        for (uint8_t r = 0; r < 3; ++r) {
+            if (r == k) continue;
+            const float f = A[r][k];
+            for (uint8_t c = k; c < 4; ++c) A[r][c] -= f * A[k][c];
+        }
+    }
+
+    const float a = A[0][3];
+    const float b = A[1][3];
+    const float c = A[2][3];
+
+    const float ref_x = rect_x + rect_w * 0.5f;
+    const float ref_y = rect_y + rect_h * 0.5f;
+    const float ref_z = a * ref_x + b * ref_y + c;
+
+    float err2 = 0.f;
+    for (uint8_t i = 0; i < point_count; ++i) {
+        const float zhat = a * xs[i] + b * ys[i] + c;
+        const float e = zs[i] - zhat;
+        err2 += e * e;
+    }
+    const float rms = sqrt(err2 / float(point_count));
+
+    // Write planar deltas into MBL mesh.
+    mbl.reset();
+    for (uint8_t row = 0; row < MESH_NUM_Y_POINTS; ++row) {
+        for (uint8_t col = 0; col < MESH_NUM_X_POINTS; ++col) {
+            const float mx = BED_X(col);
+            const float my = BED_Y(row);
+            const float zplane = a * mx + b * my + c;
+            mbl.set_z(col, row, zplane - ref_z);
+        }
+    }
+    mbl.active = 1;
+
+    SERIAL_PROTOCOLPGM("IR_PROBE_REF_Z:");
+    SERIAL_PROTOCOL_F(ref_z, 3);
+    SERIAL_PROTOCOLLN();
+    SERIAL_PROTOCOLPGM("IR_PROBE_RMS:");
+    SERIAL_PROTOCOL_F(rms, 4);
+    SERIAL_PROTOCOLLN();
+
+cleanup:
+    clean_up_after_endstop_move(l_feedmultiply);
+    endstops_hit_on_purpose();
+    if (!mbl.active) {
+        mbl.active = was_active;
+        plan_set_z_position(current_position[Z_AXIS]);
+    }
+#else
+    puts_P(PSTR("M890 unavailable (MBL disabled)"));
+#endif
+}
+
 // G81_M420 Mesh bed leveling status
 
 static void gcode_G81_M420()
@@ -6906,6 +7157,12 @@ void process_commands()
     case 420: // M420 Mesh bed leveling status
     {
         gcode_G81_M420();
+    }
+    break;
+
+    case 890: // M890 Ink-robot contact probe + planar MBL
+    {
+        gcode_M890();
     }
     break;
 
