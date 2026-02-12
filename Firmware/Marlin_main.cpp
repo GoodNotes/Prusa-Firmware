@@ -2958,7 +2958,7 @@ static void gcode_M890()
             grid_n = value;
     }
 
-    float min_z = 80.f;
+    float min_z = 20.f;
     if (code_seen('Z'))
         min_z = code_value();
 
@@ -2985,6 +2985,13 @@ static void gcode_M890()
     float xs[49];
     float ys[49];
     float zs[49];
+    float Sx = 0.f, Sy = 0.f, Sz = 0.f;
+    float Sxx = 0.f, Syy = 0.f, Sxy = 0.f;
+    float Sxz = 0.f, Syz = 0.f;
+    float A[3][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    float a = 0.f, b = 0.f, c = 0.f;
+    float ref_x = 0.f, ref_y = 0.f, ref_z = 0.f;
+    float err2 = 0.f, rms = 0.f;
 
     // Disable existing mesh correction while probing.
     const uint8_t was_active = mbl.active;
@@ -3065,9 +3072,9 @@ static void gcode_M890()
     }
 
     // Solve least-squares plane z = a*x + b*y + c.
-    float Sx = 0, Sy = 0, Sz = 0;
-    float Sxx = 0, Syy = 0, Sxy = 0;
-    float Sxz = 0, Syz = 0;
+    Sx = 0.f; Sy = 0.f; Sz = 0.f;
+    Sxx = 0.f; Syy = 0.f; Sxy = 0.f;
+    Sxz = 0.f; Syz = 0.f;
     for (uint8_t i = 0; i < point_count; ++i) {
         const float x = xs[i];
         const float y = ys[i];
@@ -3082,11 +3089,9 @@ static void gcode_M890()
         Syz += y * z;
     }
 
-    float A[3][4] = {
-        { Sxx, Sxy, Sx,  Sxz },
-        { Sxy, Syy, Sy,  Syz },
-        { Sx,  Sy,  float(point_count), Sz  },
-    };
+    A[0][0] = Sxx; A[0][1] = Sxy; A[0][2] = Sx;                A[0][3] = Sxz;
+    A[1][0] = Sxy; A[1][1] = Syy; A[1][2] = Sy;                A[1][3] = Syz;
+    A[2][0] = Sx;  A[2][1] = Sy;  A[2][2] = float(point_count); A[2][3] = Sz;
 
     // Gaussian elimination with partial pivoting.
     for (uint8_t k = 0; k < 3; ++k) {
@@ -3119,21 +3124,21 @@ static void gcode_M890()
         }
     }
 
-    const float a = A[0][3];
-    const float b = A[1][3];
-    const float c = A[2][3];
+    a = A[0][3];
+    b = A[1][3];
+    c = A[2][3];
 
-    const float ref_x = rect_x + rect_w * 0.5f;
-    const float ref_y = rect_y + rect_h * 0.5f;
-    const float ref_z = a * ref_x + b * ref_y + c;
+    ref_x = rect_x + rect_w * 0.5f;
+    ref_y = rect_y + rect_h * 0.5f;
+    ref_z = a * ref_x + b * ref_y + c;
 
-    float err2 = 0.f;
+    err2 = 0.f;
     for (uint8_t i = 0; i < point_count; ++i) {
         const float zhat = a * xs[i] + b * ys[i] + c;
         const float e = zs[i] - zhat;
         err2 += e * e;
     }
-    const float rms = sqrt(err2 / float(point_count));
+    rms = sqrt(err2 / float(point_count));
 
     // Write planar deltas into MBL mesh.
     mbl.reset();
@@ -3163,6 +3168,50 @@ cleanup:
     }
 #else
     puts_P(PSTR("M890 unavailable (MBL disabled)"));
+#endif
+}
+
+// M891 - Hotend fan control for rig orchestration.
+// Controls EXTRUDER_0_AUTO_FAN_PIN (hotend fan / camera cooling fan on this rig).
+//
+// Usage:
+//   M891 S<mode>
+//
+// Modes:
+//   S0 -> force OFF
+//   S1 -> force ON (full speed)
+//   S2 -> return to automatic firmware control
+static void gcode_M891()
+{
+#if defined(EXTRUDER_0_AUTO_FAN_PIN) && EXTRUDER_0_AUTO_FAN_PIN > -1
+    if (!code_seen('S')) {
+        puts_P(PSTR("M891 failed: S required (0=off,1=on,2=auto)"));
+        return;
+    }
+
+    const uint8_t mode = code_value_uint8();
+    switch (mode) {
+        case 0:
+            resetFanCheck();
+            setExtruderAutoFanState(0x02); // lock OFF
+            SERIAL_PROTOCOLLNPGM("HOTEND_FAN:FORCED_OFF");
+            break;
+        case 1:
+            // Do not touch print-fan state here; this rig may not have a print fan installed.
+            resetFanCheck();
+            setExtruderAutoFanState(0x03); // lock ON (bit0=on, bit1=lock)
+            SERIAL_PROTOCOLLNPGM("HOTEND_FAN:FORCED_ON");
+            break;
+        case 2:
+            hotendDefaultAutoFanState();   // release lock back to temp-based control
+            SERIAL_PROTOCOLLNPGM("HOTEND_FAN:AUTO");
+            break;
+        default:
+            puts_P(PSTR("M891 failed: S must be 0,1,2"));
+            break;
+    }
+#else
+    puts_P(PSTR("M891 unavailable (no hotend fan pin)"));
 #endif
 }
 
@@ -7163,6 +7212,12 @@ void process_commands()
     case 890: // M890 Ink-robot contact probe + planar MBL
     {
         gcode_M890();
+    }
+    break;
+
+    case 891: // M891 Hotend fan control (off/on/auto)
+    {
+        gcode_M891();
     }
     break;
 

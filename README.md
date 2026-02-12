@@ -11,9 +11,11 @@ Important: this firmware is intended for a Prusa MK3 chassis that has been repur
 - Z homing direction flipped (homes upward) and related crash-protection logic adjusted so intentional Z stall homing does not kill the machine.
 - Stock `G80` mesh probing is intentionally disabled for the rig to avoid probing outside the DUT/safe area.
 - Added `M890` ink-robot contact probing: probes a host-provided rectangle, fits a plane, writes the correction into the existing Mesh Bed Leveling table, and enables MBL for the run.
+- Added `M891` hotend-fan control (`S0` off, `S1` on, `S2` auto), useful when hotend fan is repurposed for camera cooling.
 - Contact probing uses the `Z_MIN` input (normally-closed contact loop). Probe offsets are set to `0` so compensation aligns with the tool contact point.
 
 More context: https://github.com/GoodNotes/ink-robot/blob/main/docs/prusa-firmware-customizations.md
+M890 usage guide for host/app integration: `docs/m890-contact-probing.md`
 
 ---
 
@@ -138,6 +140,51 @@ then run PF-build and simply follow the instructions:
     ./PF-build.sh
 
 PF-build currently assumes a Debian/Ubuntu (or derivative) distribution.
+
+## macOS
+### Build (CMake)
+The firmware build system is CMake-based and works on macOS as well.
+
+#### Prerequisites
+- Python 3.8+
+- `git`
+
+You can either install CMake/Ninja globally or let `./utils/bootstrap.py` fetch the pinned versions into `.dependencies`.
+
+#### Build steps
+```bash
+# clone
+git clone https://github.com/GoodNotes/Prusa-Firmware
+cd Prusa-Firmware
+
+# fetch pinned dependencies/toolchain (includes avr-gcc/prusa3dboards)
+python3 ./utils/bootstrap.py
+
+# configure (example restricted to MK3 + EN to speed up development builds)
+mkdir -p build
+cd build
+cmake .. -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TOOLCHAIN_FILE=../cmake/AvrGcc.cmake -DFW_VARIANTS=MK3 -DMAIN_LANGUAGES=en
+
+# build
+ninja MK3_ENGLISH
+```
+
+The generated `.hex` firmware file will be in `build/`.
+
+#### Apple Silicon note
+`utils/bootstrap.py` currently downloads an `avr-gcc` Darwin x86_64 toolchain archive. On Apple Silicon Macs, if AVR tools fail to execute, install Rosetta 2 and re-run the build.
+
+### Flashing On macOS (PrusaSlicer, recommended)
+Use PrusaSlicer's built-in flasher (same official path Prusa documents for MK3/MK3S/MK3S+):
+
+1. Turn the printer on and connect it over USB-B.
+2. Open PrusaSlicer.
+3. Go to `Configuration -> Flash printer firmware`.
+4. Click `Browse`, select your locally built `.hex` file from `build/`.
+5. Select the printer serial port and click `Flash`.
+6. Wait for completion on both PrusaSlicer and the printer LCD.
+
+Important for this fork: only flash this custom firmware to the repurposed Ink Robot MK3 rig, not a stock printer.
 
 
 ## Windows
