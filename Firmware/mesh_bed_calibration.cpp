@@ -973,7 +973,7 @@ bool find_bed_induction_sensor_point_z(float minimum_z, uint8_t n_iter, int
     for (uint8_t i = 0; i < n_iter; ++ i)
 	{
 
-		current_position[Z_AXIS] += high_deviation_occured ? 0.5 : 0.2;
+		current_position[Z_AXIS] += high_deviation_occured ? 1.0 : 0.5;
 		float z_bckp = current_position[Z_AXIS];
 		go_to_current(homing_feedrate[Z_AXIS]/60);
 		// Move back down slowly to find bed.
@@ -1012,7 +1012,7 @@ bool find_bed_induction_sensor_point_z(float minimum_z, uint8_t n_iter, int
         z += current_position[Z_AXIS];
 		//printf_P(PSTR("Z[%d] = %d, dz=%d\n"), i, (int)(current_position[Z_AXIS] * 1000), (int)(dz * 1000));
 		//printf_P(PSTR("Z- measurement deviation from avg value %f um\n"), dz);
-		if (dz > 0.05) { //deviation > 50um
+		if (dz > 0.25) { //deviation > 250um
 			if (high_deviation_occured == false) { //first occurence may be caused in some cases by mechanic resonance probably especially if printer is placed on unstable surface
 				//printf_P(PSTR("high dev. first occurence\n"));
 				delay_keep_alive(500); //damping
