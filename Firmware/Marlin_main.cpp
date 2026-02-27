@@ -1565,33 +1565,9 @@ void setup()
 
 #ifdef UVLO_SUPPORT
   if (printer_recovering()) { //previous print was terminated by UVLO
-      manage_heater(); // Update temperatures
-      //Restore printing type
-      saved_printing_type = eeprom_read_byte((uint8_t*)EEPROM_UVLO_PRINT_TYPE);
-#ifdef DEBUG_UVLO_AUTOMATIC_RECOVER
-      printf_P(_N("Power panic detected!\nCurrent bed temp:%d\nSaved bed temp:%d\n"), (int)degBed(), eeprom_read_byte((uint8_t*)EEPROM_UVLO_TARGET_BED));
-#endif //DEBUG_UVLO_AUTOMATIC_RECOVER
-      uvlo_auto_recovery_ready = (degBed() > ( (float)eeprom_read_byte((uint8_t*)EEPROM_UVLO_TARGET_BED) - AUTOMATIC_UVLO_BED_TEMP_OFFSET));
-      if (uvlo_auto_recovery_ready){
-#ifdef DEBUG_UVLO_AUTOMATIC_RECOVER
-        puts_P(_N("Automatic recovery!"));
-#endif //DEBUG_UVLO_AUTOMATIC_RECOVER
-        recover_print(1);
-      } else {
-#ifdef DEBUG_UVLO_AUTOMATIC_RECOVER
-        puts_P(_N("Normal recovery!"));
-#endif //DEBUG_UVLO_AUTOMATIC_RECOVER
-        if (saved_printing_type == PowerPanic::PRINT_TYPE_HOST) {
-          recover_print(0);
-        } else {
-          const uint8_t btn = lcd_show_multiscreen_message_yes_no_and_wait_P(_T(MSG_RECOVER_PRINT), false);
-          if ( btn == LCD_LEFT_BUTTON_CHOICE) {
-            recover_print(0);
-          } else { // LCD_MIDDLE_BUTTON_CHOICE
-            cancel_saved_printing();
-          }
-        }
-      }
+      // Ink Robot rigs should never auto-recover interrupted prints on boot.
+      cancel_saved_printing();
+      uvlo_auto_recovery_ready = false;
   }
 
   // Only arm the uvlo interrupt _after_ a recovering print has been initialized and
